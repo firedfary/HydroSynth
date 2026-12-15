@@ -1,6 +1,6 @@
 # Agent Workspace Rules
 
-- Unless explicitly requested otherwise by the user, all Python scripts/commands must be executed using the `nc` Conda environment (`C:\Users\fired\anaconda3\envs\nc\python.exe`).
+- Unless explicitly requested otherwise by the user, all Python scripts/commands must be executed using the `nc` Python virtual environment (`D:\venvs\nc\Scripts\python.exe`).
 - Put all project-related literature/reference materials in `D:\HydroSynth\ref` by default, including Zotero exports, BibTeX/RIS files, PDFs, notes, literature reviews, and other non-code reference artifacts. The `ref` folder is intentionally not tracked by git to avoid uploading these materials to GitHub.
 
 # Data & Workspace Architecture Rules (数据与工作空间管理规范)
@@ -33,6 +33,23 @@
 - **论文配图自动桌面同步**：凡是选定用于学术论文、工作汇报或答辩 PPT 的配图，在生成或确定使用时，**必须同时复制一份**至桌面对应的自研课题文件夹中保留备份：
   - 目标路径：`C:\Users\fired\OneDrive\Desktop\文献与汇报\02_自研课题与论文/<对应自研课题>/figures/`（若配图数量较少或为单张核心流程图/架构图，亦可直接存放在该课题根目录下）。
 - **图表格式与清晰度**：论文配图必须采用高清无损格式，优先保存矢量格式（`.svg`、`.pdf`）或高分辨率光栅图（`.png`，$\ge 300\text{ DPI}$），图名需反映学术内涵（如 `spatial_taylor_diagram.png` 或 `空间相关系数对比图.png`）。
+
+# Academic Paper Writing & Formatting Rules (学术论文写作与排版规范)
+
+## 1. Word 手稿基础排版红线
+- **正文文本格式**：正文字体统一使用 **Times New Roman**（中英文混排中仅中文使用宋体，严禁混用微软雅黑等非学术字体），字号为 **小四号（12 pt）**，**二倍行距**（`w:line="480"`, `w:lineRule="auto"`），**首行缩进 2 字符**（`w:firstLineChars="200"`, `w:firstLine="480"`），两端对齐，使用 `Normal`（正文）样式。
+- **图片排版规范**：所有插图所在段落必须使用 **“正文”（`Normal`）** 样式，**居中对齐**（`w:jc="center"`），环绕文字必须选择 **嵌入型（`wp:inline`）**，严禁使用浮动锚定（`wp:anchor`）；**严禁保留段落标记**（如 Word 左侧显示方形黑点的 `w:keepNext`、“段中不分页”或多余段前/段后间距、首行缩进），段落属性仅保留居中对齐（`<w:jc w:val="center"/>`）。
+- **数学公式规范**：所有独立编号公式以及正文中涉及分式、根号、求和、算子、上下标组合或矩阵的数学表达式，**必须使用 Word 原生公式（OMML，`<m:oMath>`）**（推荐通过 Office 自带 `MML2OMML.XSL` 将 MathML 转换生成），严禁以普通文本拼接 Unicode 符号代替；独立编号公式采用居中制表位放置公式本体、右对齐制表位放置公式编号（如 `(1)`）。
+
+## 2. 内容严谨性、可复现性与语言自查清单（审稿防质疑准则）
+- **严禁残留审稿回复语言**：正文中不得出现 `Reviewer #1`、`addressing Reviewer concerns` 等审稿回复措辞；所有补充分析与对照实验须改写为客观的科学动机陈述。
+- **表内差值方向与舍入一致性**：同表相邻差值列（如 `ΔdACC`、`ΔMSEmm`）必须保持统一的方向定义（如统一按 `A − B` 计算），并在列名或表注中明示正负号物理意义；若差值或百分比由未舍入均值算得（与展示的 4 位小数存在 `±0.0001` 或 `0.1%` 尾差），须在表注或正文明确说明。
+- **跨表/跨节数值、模型与窗口严格对应**：引用指标数值时必须明确标注对应模型（避免将子模型成绩与集成模型混淆）、评估窗口（如 `107m` 3-fold vs `128m` 4-fold）及指标空间定义（如物理量空间 `MSESS` vs 标准化 `√P` 空间 `dMSESS`），严禁无标注混用或跨节口径不一致。
+- **禁止选择性报告（正反证据并列披露）**：独立盲测期或消融实验中的负面或中性结果（如盲测窗口空间 `dACC` 低于基线、去海洋输入后全季均值略高于完整模型）必须在摘要、正文及结论中诚实并列披露，并给出物理解释。
+- **统计检验口径一致与慎用不显著结论**：方法节声明的检验方向（如双侧 Wilcoxon / block-bootstrap）须与结果节一致；`p > 0.05` 的非显著差异严禁表述为“退化/证实因果”，应客观表述为“方向一致但统计不显著（n.s.）”；慎用 `verify`、`establish`、`confirm`、`operational` 等强断言动词。
+- **数学近似、参数匹配与实验边界诚实表述**：使用气候学方差替代条件方差的 Jensen 纠偏须表述为 `climatological-variance Jensen correction`（不得称 `exact/unbiased`）；参数量存在 ~10% 差异的基线应表述为 `approximately parameter-matched`（不得称 `strictly capacity-matched`）；压缩倍率、研究区裁剪范围（区分宽域裁剪框 `0°–60°N` 与实际陆地格点掩膜）、缺测月份与上游文件的一一对应原因、滞后判定时点（如 `M − 2` Niño3.4）及混合方差缩放步骤均须前后一致且无矛盾。
+- **指标清单、自定义量与训练细节闭环**：方法节列出的所有指标（如 `MAE`、`ACC_SPI`、`ACC_log1p`）均须在表格或正文中报告数值；自定义缩写与术语（`d` 前缀、`dMSESS`、`amp_ratio`、`Gain/Spread`、各变量组内正交 PC、高斯平滑格点/度数、多种子集合划分、分模块 `weight_decay` 与正则权重系数来源）须首次定义并保持模型名称全局统一（必要时在表注给出简称—图例映射）；避免 `IOD Dipole`、`increases by +62.6%` 等语义重复。
+- **学术语态去浮夸与排版符号统一**：杜绝营销式或夸张修辞（如 `Flagship`、`catastrophic`、`ultra-compact`、`truly fair`、`candid`、`severe pitfalls` 及高频滥用 `strictly`）；全篇统一使用 Unicode 负号（`−`，U+2212）、规范上标单位（`mm month⁻¹`）及连接号（`–` vs `-`）；拆分 60 词以上超长句，消除摘要与 Highlights 的逐字重复；逐项核对作者上标、通讯作者脚注、基金号格式（`Grant Nos.`）及 `References` 标题规范。
 
 # Naming Conventions & Organization Discipline (命名规范与条理化纪律)
 
