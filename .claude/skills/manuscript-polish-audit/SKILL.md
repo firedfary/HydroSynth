@@ -1,6 +1,6 @@
 ---
 name: manuscript-polish-audit
-description: Rigorous end-to-end academic manuscript and publication-figure polish & audit workflow. Use when revising a draft paper (Word .docx and matplotlib figures) to enforce: (1) qualitative, concise abstracts; (2) bolded/marked improvements in tables; (3) disciplined 2-decimal precision (4-decimal only when 2 decimals cannot distinguish values); (4) readable prose without parenthetical number dumps; (5) tight logical architecture and ML/baseline literature scaffolding in the Introduction; (6) 100% unified model/method naming across text, tables, and figures; (7) sentence-by-sentence logical closure (clear subject-referent and transition bridges before enumerations); (8) publication-scale figure font sizing (computed from target journal column width in mm/in); and (9) objective, non-exaggerated academic tone with trackable color-marked edits.
+description: Rigorous end-to-end academic manuscript and publication-figure polish & audit workflow. Use when revising a draft paper (Word .docx and matplotlib figures) to enforce: (1) qualitative, concise abstracts; (2) bolded/marked improvements in tables; (3) disciplined 2-decimal precision (4-decimal only when 2 decimals cannot distinguish values); (4) readable prose without parenthetical number dumps; (5) tight logical architecture and ML/baseline literature scaffolding in the Introduction; (6) 100% unified model/method naming across text, tables, and figures; (7) sentence-by-sentence logical closure (clear subject-referent and transition bridges before enumerations); (8) publication-scale figure font sizing (computed from target journal column width in mm/in); (9) objective, non-exaggerated academic tone with trackable color-marked edits; and (10) verified references, live DOIs/external links, uniform bibliography formatting, and native Zotero Word field integrity.
 ---
 
 # Academic Manuscript & Figure Polish Audit
@@ -98,10 +98,18 @@ A systematic, repeatable protocol for auditing and revising scientific manuscrip
 - **Sentence-Level Revision Highlighting**:
   - Mark edits in review color **strictly at the sentence level**: if any part of a sentence is modified, highlight that entire sentence; leave unmodified sentences in their original formatting/color (never highlight an entire paragraph when only 1–2 sentences changed).
 
+### Rule 10 — Reference Verification, Formatting & Zotero Field Integrity
+- **Goal**: Guarantee zero dead DOIs, zero citation–context or author-order errors, uniform journal formatting, and clean Zotero Word fields without local/OneDrive path links.
+- **Verification & Repair Protocol** (see [reference-zotero-workflow.md](./references/reference-zotero-workflow.md) and [ref_audit_zotero.py](./scripts/ref_audit_zotero.py)):
+  1. **Cross-Check & Online Metadata Audit**: Verify 1:1 parity between in-text citations and `References`; validate every DOI/URL via DOI Handle (`doi.org/api/handles/`), Crossref, DataCite (for arXiv DOIs), and OpenAlex to catch `404` DOIs, Chinese surname/given-name inversions, wrong publication years, missing volumes/article numbers/DOIs, arXiv preprints with published conference/journal versions, and topical mismatches between cited abstracts and manuscript claims.
+  2. **Uniform Bibliography Formatting**: Enforce a single journal naming convention (e.g., Elsevier ISO-4 abbreviations with periods) across all entries, italicize journal/book/proceedings titles (`<w:i/>`), disambiguate same-author-year citations (`2024a`/`2024b`), keep `References` heading typography consistent (no stray `宋体`/`等线` font overrides), and maintain chronological-then-alphabetical ordering inside parenthetical citations.
+  3. **Native Zotero Fields Instead of Bookmark Anchors**: Never add internal `<w:hyperlink w:anchor="...">` bookmark links to in-text citations (Word inside OneDrive folders renders their tooltips as local/OneDrive paths). Instead, wrap every in-text citation in native `ADDIN ZOTERO_ITEM CSL_CITATION` Word fields (reusing earlier-draft `uris` when available and preserving `<w:rPr>` revision colors such as `#EE0000`), wrap the bibliography in `ADDIN ZOTERO_BIBL`, and attach `<w:hyperlink r:id="..." TargetMode="External">` exclusively to `https://` DOI/official URLs.
+
 ## 2. Iterative Execution & QA Workflow
 
 1. **Pre-Edit Inventory**:
    - Extract full text, tables, and embedded images from target `.docx`.
+   - Run `D:\venvs\nc\Scripts\python.exe .claude\skills\manuscript-polish-audit\scripts\ref_audit_zotero.py audit <target.docx> --online` to inventory citations, Zotero fields, and online DOI/metadata health.
    - Verify all numerical claims against source experiment JSONs/NPZs.
    - Compute exact scaling factors `W_pub / W_canvas` for every figure.
    - Establish the Canonical Model Name Table and Precision Policy.
@@ -126,5 +134,5 @@ A systematic, repeatable protocol for auditing and revising scientific manuscrip
      - Sentence-level color highlighting (no whole-paragraph highlighting when only 1–2 sentences changed).
      - Introduction scaffolding (baseline monthly skill + ML monthly precipitation literature + clear transition).
      - Paragraph-by-paragraph logical closure check.
-     - Word formatting invariants (inline figures, no `keepNext` on image paragraphs, `Normal` style, `tblHeader`/`cantSplit`, bidirectional citation parity).
+     - Word formatting invariants (inline figures, no `keepNext` on image paragraphs, `Normal` style, `tblHeader`/`cantSplit`) and reference/Zotero invariants (zero plain-text citation regressions, balanced `begin/separate/end` fields, 100% live external `https://` DOI links, zero `w:anchor` links, italicized journals).
    - Only declare complete when all automated and visual checks pass with zero exceptions.
