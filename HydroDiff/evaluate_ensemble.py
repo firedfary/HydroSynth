@@ -1,11 +1,14 @@
 """Multi-Member Ensemble Evaluation for HydroDiff on the Independent Test Split.
 
 Evaluates:
-1. Deterministic skill of the Ensemble Mean (ACC, RMSE, MAE, Bias).
-2. Distribution and skill of individual stochastic members.
-3. Spatial Ensemble Spread (Uncertainty Quantification) and Spread-Skill Ratio (SSR).
-4. 2-row multi-panel visualization: Ground Truth, Condition, Ensemble Mean, Error, Spread, and 5 Realizations.
-5. Structured JSON metrics saved to <HYDRO_WORKSPACE>/results/HydroDiff/full_run/.
+1. Deterministic skill of the Ensemble Mean (ACC, RMSE, MAE, Bias, Amplitude Ratio).
+2. Individual stochastic member skill distribution (ACC, RMSE, MAE, positive ratio).
+3. Direct comparison against strictly leak-free baselines on the exact same test split:
+   - Zero Anomaly (Climatology)
+   - Raw LR Ch0 (ECMWF SEAS5 Lead-0 precipitation anomaly, train-only climatology)
+   - Train OLS Prior (2-parameter OLS scaling of Raw LR Ch0 fitted on Train)
+4. Spatial Ensemble Spread and Spread-Skill Ratio (SSR).
+5. Multi-panel visualizations & structured JSON metrics saved to <HYDRO_WORKSPACE>/results/HydroDiff/full_run/.
 """
 
 from __future__ import annotations
@@ -18,7 +21,6 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -29,14 +31,15 @@ from HydroDiff.data.dataset import create_spatiotemporal_splits
 from HydroDiff.data.metrics import compute_acc, compute_mae, compute_rmse, compute_spatial_metrics
 from HydroDiff.diffusion.gaussian_diffusion import GaussianDiffusion
 from HydroDiff.models.conditional_unet import ConditionalUNet
-from HydroDiff.project_paths import experiment_dir, paths
+from HydroDiff.project_paths import experiment_dir
+from HydroDiff.train_full import compute_split_baselines
 
 
 def evaluate_ensemble_pipeline(
     checkpoint_path: str | Path | None = None,
     num_members: int = 10,
     ddim_steps: int = 25,
-    eta: float = 0.0,
+    eta: float = 0.5,
     batch_size: int = 8,
     device_str: str = "cuda:0" if torch.cuda.is_available() else "cpu",
 ) -> dict:
@@ -61,32 +64,33 @@ def evaluate_ensemble_pipeline(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
     print(f"Loading checkpoint from: {checkpoint_path}")
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     cfg = checkpoint.get("config", {})
-    stats = checkpoint.get("stats", {})
     base_channels = cfg.get("base_channels", 32)
     prediction_type = cfg.get("prediction_type", "sample")
     num_timesteps = cfg.get("num_timesteps", 100)
-
-    # 1. Load Data Splits
-    u_net_cache = paths.workspace_root / "cache" / "U_Net_3D"
-    hr_file = u_net_cache / "station_observations" / "hr_observations_ref1994_2010_aligned.npy"
-    lr_file = u_net_cache / "prepared" / "lr_unet" / "lr_data_reconstructed2.npy"
+    residual_mode = cfg.get("residual_mode", True)
 
     splits = create_spatiotemporal_splits(
-        hr_file=hr_file,
-        lr_file=lr_file,
         split_ratios=(0.8, 0.1, 0.1),
         pad_to=(128, 144),
         spatial_crop=None,
+        clim_floor_mm=0.1,
+        residual_mode=residual_mode,
+        return_prior=True,
     )
 
     test_ds = splits["test"]
+    stats = splits["stats"]
     transform = splits["transform"]
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
-    print(f"Test samples: {len(test_ds)} (Independent future evaluation split)")
+    print(
+        f"Test samples: {len(test_ds)} "
+        f"({stats['test_date_range'][0]} to {stats['test_date_range'][1]}, Lead-0 downscaling)"
+    )
 
-    # 2. Reconstruct Model & Diffusion
+    test_baselines = compute_split_baselines(test_ds)
+
     model = ConditionalUNet(
         in_channels=1,
         condition_channels=10,
@@ -106,60 +110,55 @@ def evaluate_ensemble_pipeline(
         prediction_type=prediction_type,
     ).to(device)
 
-    # 3. Generate Ensemble Members
-    print(f"\nGenerating {num_members} ensemble members per test sample via stochastic initial noise...")
+    # Create one independent generator per ensemble member OUTSIDE the batch loop
+    member_generators = [
+        torch.Generator(device=device).manual_seed(42 + k * 1000) for k in range(num_members)
+    ]
+
+    print(f"\nGenerating {num_members} ensemble members per test sample...")
     all_gt_phys = []
     all_cond_first_ch = []
     all_masks = []
-    all_member_phys = [[] for _ in range(num_members)]  # K lists of arrays
+    all_member_phys = [[] for _ in range(num_members)]
 
     with torch.no_grad():
-        for b_x0, b_cond, b_mask in test_loader:
+        for b_x0, b_cond, b_mask, b_prior in test_loader:
             b_size = b_x0.shape[0]
             b_cond_dev = b_cond.to(device)
 
-            gt_p = test_ds.denormalize(b_x0)                         # [B, 1, 120, 140]
-            m_np = transform.unpad_tensor(b_mask).cpu().numpy()      # [B, 1, 120, 140]
-            c_np = transform.unpad_tensor(b_cond)[:, :1].cpu().numpy()  # [B, 1, 120, 140]
+            gt_p = test_ds.denormalize(b_x0, prior=b_prior)                # [B, 1, 120, 140]
+            m_np = transform.unpad_tensor(b_mask).cpu().numpy()             # [B, 1, 120, 140]
+            c_np = transform.unpad_tensor(b_cond)[:, :1].cpu().numpy()      # [B, 1, 120, 140]
 
             all_gt_phys.append(gt_p)
             all_masks.append(m_np)
             all_cond_first_ch.append(c_np)
 
-            # Sample K members with different random initial noise
             for k in range(num_members):
-                gen = torch.Generator(device=device).manual_seed(42 + k * 1000)
                 recon_norm = diffusion.ddim_sample(
                     model=model,
                     condition=b_cond_dev,
                     shape=(b_size, 1, 128, 144),
                     num_inference_steps=ddim_steps,
                     eta=eta,
-                    generator=gen,
+                    generator=member_generators[k],
                 )
-                recon_phys = test_ds.denormalize(recon_norm)  # [B, 1, 120, 140]
+                recon_phys = test_ds.denormalize(recon_norm, prior=b_prior)  # [B, 1, 120, 140]
                 all_member_phys[k].append(recon_phys)
 
-    # Concatenate all batches along N dimension
-    gt_all = np.concatenate(all_gt_phys, axis=0)                # [N_test, 1, 120, 140]
-    masks_all = np.concatenate(all_masks, axis=0)              # [N_test, 1, 120, 140]
-    cond_all = np.concatenate(all_cond_first_ch, axis=0)        # [N_test, 1, 120, 140]
+    gt_all = np.concatenate(all_gt_phys, axis=0)         # [N_test, 1, 120, 140]
+    masks_all = np.concatenate(all_masks, axis=0)        # [N_test, 1, 120, 140]
+    cond_all = np.concatenate(all_cond_first_ch, axis=0) # [N_test, 1, 120, 140]
     N_test = gt_all.shape[0]
 
-    # Stack ensemble members: [K, N_test, 1, 120, 140]
     members_stacked = np.stack([np.concatenate(m_list, axis=0) for m_list in all_member_phys], axis=0)
-
-    # 4. Compute Ensemble Statistics
-    print("\nComputing ensemble statistical metrics...")
-    # Ensemble Mean: [N_test, 1, 120, 140]
     ens_mean = np.mean(members_stacked, axis=0)
-
-    # Ensemble Spread: [N_test, 1, 120, 140]
     ens_spread = np.std(members_stacked, axis=0, ddof=1) if num_members > 1 else np.zeros_like(ens_mean)
 
-    # Evaluation per test sample
-    ens_mean_accs, ens_mean_rmses, ens_mean_maes = [], [], []
+    ens_mean_metrics = []
     member_accs = [[] for _ in range(num_members)]
+    member_rmses = [[] for _ in range(num_members)]
+    member_maes = [[] for _ in range(num_members)]
     spread_list = []
 
     for i in range(N_test):
@@ -168,45 +167,56 @@ def evaluate_ensemble_pipeline(
         p_mean = ens_mean[i, 0]
         s = ens_spread[i, 0]
 
-        # Ensemble Mean skill
-        ens_mean_accs.append(compute_acc(p_mean, t, m))
-        ens_mean_rmses.append(compute_rmse(p_mean, t, m))
-        ens_mean_maes.append(compute_mae(p_mean, t, m))
+        ens_mean_metrics.append(compute_spatial_metrics(p_mean, t, m))
         spread_list.append(float(np.mean(s[m])))
 
-        # Individual member skills
         for k in range(num_members):
             p_k = members_stacked[k, i, 0]
             member_accs[k].append(compute_acc(p_k, t, m))
+            member_rmses[k].append(compute_rmse(p_k, t, m))
+            member_maes[k].append(compute_mae(p_k, t, m))
 
-    # Overall Summary
+    ens_mean_accs = [m["acc"] for m in ens_mean_metrics]
+    ens_mean_rmses = [m["rmse"] for m in ens_mean_metrics]
+    ens_mean_maes = [m["mae"] for m in ens_mean_metrics]
+
     mean_acc = float(np.mean(ens_mean_accs))
     mean_rmse = float(np.mean(ens_mean_rmses))
     mean_mae = float(np.mean(ens_mean_maes))
+    mean_bias = float(np.mean([m["bias"] for m in ens_mean_metrics]))
+    mean_amp_ratio = float(np.mean([m["amplitude_ratio"] for m in ens_mean_metrics]))
+    ens_pos_ratio = float(np.mean([a > 0 for a in ens_mean_accs]))
+
     mean_spread = float(np.mean(spread_list))
     spread_skill_ratio = float(mean_spread / mean_rmse) if mean_rmse > 1e-6 else 0.0
 
     member_mean_accs = [float(np.mean(accs)) for accs in member_accs]
     avg_individual_acc = float(np.mean(member_mean_accs))
+    avg_individual_rmse = float(np.mean(member_rmses))
+    avg_individual_mae = float(np.mean(member_maes))
+    member_pos_ratio = float(np.mean(np.array(member_accs) > 0))
+
+    raw_base = test_baselines["raw_lr_ch0"]
+    ols_base = test_baselines["train_ols_prior"]
+    zero_base = test_baselines["zero_anomaly"]
 
     print("============================================================")
-    print(" Independent Test Split Performance (38 Months: 2021-2024) ")
+    print(f" Independent Test Split ({N_test} Months: {stats['test_date_range'][0]} to {stats['test_date_range'][1]}) ")
     print("============================================================")
-    print(f" Ensemble Mean ACC          : {mean_acc:.4f}  (Std: {np.std(ens_mean_accs):.4f})")
-    print(f" Ensemble Mean RMSE         : {mean_rmse:.4f}")
-    print(f" Ensemble Mean MAE          : {mean_mae:.4f}")
-    print(f" Average Member ACC         : {avg_individual_acc:.4f}  (Range: {min(member_mean_accs):.4f} - {max(member_mean_accs):.4f})")
-    print(f" Average Ensemble Spread    : {mean_spread:.4f}")
-    print(f" Spread-Skill Ratio (SSR)   : {spread_skill_ratio:.4f}  (Spread / RMSE)")
+    print(f" [Baseline] Zero Anomaly    : RMSE={zero_base['rmse']:.4f}, MAE={zero_base['mae']:.4f}")
+    print(f" [Baseline] Raw LR Ch0      : ACC={raw_base['acc']:.4f} (Pos {raw_base['pos_acc_ratio']*100:.1f}%), RMSE={raw_base['rmse']:.4f}, MAE={raw_base['mae']:.4f}")
+    print(f" [Baseline] Train OLS Prior : ACC={ols_base['acc']:.4f} (Pos {ols_base['pos_acc_ratio']*100:.1f}%), RMSE={ols_base['rmse']:.4f}, MAE={ols_base['mae']:.4f}")
+    print("------------------------------------------------------------")
+    print(f" HydroDiff Ensemble Mean    : ACC={mean_acc:.4f} (Std: {np.std(ens_mean_accs):.4f}, Pos {ens_pos_ratio*100:.1f}%)")
+    print(f" HydroDiff Ensemble RMSE/MAE: RMSE={mean_rmse:.4f}, MAE={mean_mae:.4f}, AmpRatio={mean_amp_ratio:.4f}")
+    print(f" HydroDiff Single Member Avg: ACC={avg_individual_acc:.4f} (Range: {min(member_mean_accs):.4f}-{max(member_mean_accs):.4f}, Pos {member_pos_ratio*100:.1f}%)")
+    print(f" HydroDiff Single RMSE/MAE  : RMSE={avg_individual_rmse:.4f}, MAE={avg_individual_mae:.4f}")
+    print(f" Average Ensemble Spread    : {mean_spread:.4f} | SSR = {spread_skill_ratio:.4f}")
     print(f" Ensemble Gain over Members : +{(mean_acc - avg_individual_acc):.4f} ACC")
+    print(f" Skill Delta vs Raw LR Ch0  : {(mean_acc - raw_base['acc']):+.4f} ACC | {(mean_rmse - raw_base['rmse']):+.4f} RMSE")
     print("============================================================")
 
-    # 5. High-Resolution Visual Comparison
-    print("\nGenerating multi-panel ensemble visualizations...")
-    
-    # 1. Best Case (Highest Ensemble Mean ACC)
     best_acc_idx = int(np.argmax(ens_mean_accs))
-    # 2. Typical Case (Closest to Median Ensemble Mean ACC)
     median_acc = float(np.median(ens_mean_accs))
     median_acc_idx = int(np.argmin(np.abs(np.array(ens_mean_accs) - median_acc)))
 
@@ -215,6 +225,7 @@ def evaluate_ensemble_pipeline(
         ("ensemble_evaluation_typical.png", median_acc_idx, f"Typical Median-Skill Case (Sample {median_acc_idx})"),
     ]
 
+    saved_figs = []
     for filename, vis_idx, case_title in vis_cases:
         t_vis = np.where(masks_all[vis_idx, 0] > 0, gt_all[vis_idx, 0], np.nan)
         c_vis = cond_all[vis_idx, 0]
@@ -225,13 +236,12 @@ def evaluate_ensemble_pipeline(
         fig, axs = plt.subplots(2, 5, figsize=(22, 9), dpi=160)
         fig.suptitle(f"HydroDiff Test Set Ensemble Evaluation - {case_title}", fontsize=16, y=0.98)
 
-        # Row 1: Deterministic Overview & Uncertainty
         im0 = axs[0, 0].imshow(t_vis, cmap="RdBu_r")
         axs[0, 0].set_title(f"Ground Truth Observation\n(Test Sample {vis_idx})", fontsize=12)
         plt.colorbar(im0, ax=axs[0, 0], fraction=0.046, pad=0.04)
 
         im1 = axs[0, 1].imshow(c_vis, cmap="Blues")
-        axs[0, 1].set_title("Driving Condition (Ch 0)\n(Coarse Base Field)", fontsize=12)
+        axs[0, 1].set_title("Driving Condition (Ch 0)\n(Leak-Free Coarse Precip)", fontsize=12)
         plt.colorbar(im1, ax=axs[0, 1], fraction=0.046, pad=0.04)
 
         im2 = axs[0, 2].imshow(m_vis, cmap="RdBu_r")
@@ -245,11 +255,10 @@ def evaluate_ensemble_pipeline(
         plt.colorbar(im3, ax=axs[0, 3], fraction=0.046, pad=0.04)
 
         im4 = axs[0, 4].imshow(spd_vis, cmap="Purples")
-        axs[0, 4].set_title(f"Ensemble Spread $\\sigma_K$\n(Uncertainty)", fontsize=12)
+        axs[0, 4].set_title("Ensemble Spread $\\sigma_K$\n(Uncertainty)", fontsize=12)
         plt.colorbar(im4, ax=axs[0, 4], fraction=0.046, pad=0.04)
 
-        # Row 2: 5 Individual Ensemble Members
-        for k in range(5):
+        for k in range(min(5, num_members)):
             m_k = np.where(masks_all[vis_idx, 0] > 0, members_stacked[k, vis_idx, 0], np.nan)
             im_k = axs[1, k].imshow(m_k, cmap="RdBu_r")
             k_acc = member_accs[k][vis_idx]
@@ -265,23 +274,47 @@ def evaluate_ensemble_pipeline(
         fig_path = fig_dir / filename
         plt.savefig(fig_path, bbox_inches="tight")
         plt.close()
+        saved_figs.append(str(fig_path))
         print(f"Saved ensemble visualization figure to: {fig_path}")
 
-    # 6. Save JSON Results
     results = {
         "status": "COMPLETED",
+        "residual_mode": residual_mode,
+        "lead_time": 0,
+        "test_date_range": stats["test_date_range"],
         "num_test_samples": N_test,
         "num_members": num_members,
         "ddim_steps": ddim_steps,
         "eta": eta,
         "ensemble_mean_acc": mean_acc,
+        "ensemble_mean_acc_std": float(np.std(ens_mean_accs)),
+        "ensemble_mean_pos_acc_ratio": ens_pos_ratio,
         "ensemble_mean_rmse": mean_rmse,
         "ensemble_mean_mae": mean_mae,
+        "ensemble_mean_bias": mean_bias,
+        "ensemble_mean_amplitude_ratio": mean_amp_ratio,
         "average_member_acc": avg_individual_acc,
+        "member_acc_range": [min(member_mean_accs), max(member_mean_accs)],
+        "average_member_pos_acc_ratio": member_pos_ratio,
+        "average_member_rmse": avg_individual_rmse,
+        "average_member_mae": avg_individual_mae,
         "ensemble_gain_acc": mean_acc - avg_individual_acc,
         "ensemble_spread_mean": mean_spread,
         "spread_skill_ratio": spread_skill_ratio,
-        "figure_path": str(fig_path),
+        "test_baselines": test_baselines,
+        "skill_delta_vs_raw_lr_acc": mean_acc - raw_base["acc"],
+        "skill_delta_vs_raw_lr_rmse": mean_rmse - raw_base["rmse"],
+        "skill_delta_vs_ols_prior_acc": mean_acc - ols_base["acc"],
+        "skill_delta_vs_ols_prior_rmse": mean_rmse - ols_base["rmse"],
+        "best_sample_idx": best_acc_idx,
+        "best_sample_acc": float(ens_mean_accs[best_acc_idx]),
+        "best_sample_rmse": float(ens_mean_rmses[best_acc_idx]),
+        "best_sample_member_accs": [float(member_accs[k][best_acc_idx]) for k in range(min(5, num_members))],
+        "median_sample_idx": median_acc_idx,
+        "median_sample_acc": float(ens_mean_accs[median_acc_idx]),
+        "median_sample_rmse": float(ens_mean_rmses[median_acc_idx]),
+        "median_sample_member_accs": [float(member_accs[k][median_acc_idx]) for k in range(min(5, num_members))],
+        "figure_paths": saved_figs,
         "checkpoint_evaluated": str(checkpoint_path),
     }
 
@@ -298,7 +331,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to checkpoint (default: best_model.pt)")
     parser.add_argument("--members", type=int, default=10, help="Number of ensemble members K")
     parser.add_argument("--ddim_steps", type=int, default=25, help="Number of DDIM steps")
-    parser.add_argument("--eta", type=float, default=0.0, help="DDIM stochasticity parameter")
+    parser.add_argument("--eta", type=float, default=0.5, help="DDIM stochasticity parameter")
     parser.add_argument("--batch_size", type=int, default=8, help="Batch size")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu", help="Device")
 

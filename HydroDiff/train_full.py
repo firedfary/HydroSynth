@@ -1,12 +1,11 @@
-"""Full-Domain Training and Validation Monitoring for HydroDiff.
+"""Full-Domain Training and Validation Monitoring for HydroDiff (Leak-Free Residual Diffusion).
 
 Features:
-1. Full-dataset training across 292 historical months (1994-2018).
-2. Leakage-free normalization strictly calibrated on training set.
-3. Full-domain padded grid (128x144) training with masked loss.
-4. Periodic validation evaluation (every N epochs) using fast DDIM reverse sampling.
-5. Tracking of best validation ACC and automatic early stopping.
-6. Checkpoints and training curves saved to <HYDRO_WORKSPACE>/results/HydroDiff/full_run/.
+1. Full-dataset training across 292 historical months (1994-01 to 2018-07).
+2. Strictly train-only LR climatology, LR Z-score, OLS coarse prior, and residual normalization.
+3. Full-domain padded grid (128x144) residual diffusion training with masked loss.
+4. Periodic deterministic validation evaluation (DDIM eta=0.0) benchmarked against raw LR & OLS baselines.
+5. Checkpoints and training curves saved to <HYDRO_WORKSPACE>/results/HydroDiff/full_run/.
 """
 
 from __future__ import annotations
@@ -31,7 +30,37 @@ from HydroDiff.data.dataset import create_spatiotemporal_splits
 from HydroDiff.data.metrics import compute_spatial_metrics
 from HydroDiff.diffusion.gaussian_diffusion import GaussianDiffusion
 from HydroDiff.models.conditional_unet import ConditionalUNet
-from HydroDiff.project_paths import experiment_dir, paths
+from HydroDiff.project_paths import experiment_dir
+
+
+def compute_split_baselines(dataset) -> dict:
+    """Compute Zero-Anomaly, Raw LR Ch0, and Train OLS Prior metrics on a split."""
+    hr = dataset.hr_raw_unpadded[:, 0]
+    mask = dataset.mask[:, 0]
+    prior = dataset.prior_unpadded[:, 0]
+    raw_tp = dataset.raw_lr_tp_anom
+
+    zero_metrics = [compute_spatial_metrics(np.zeros_like(hr[i]), hr[i], mask[i]) for i in range(len(hr))]
+    prior_metrics = [compute_spatial_metrics(prior[i], hr[i], mask[i]) for i in range(len(hr))]
+    raw_metrics = (
+        [compute_spatial_metrics(raw_tp[i], hr[i], mask[i]) for i in range(len(hr))]
+        if raw_tp is not None
+        else prior_metrics
+    )
+
+    def summarize(mlist):
+        return {
+            "acc": float(np.mean([m["acc"] for m in mlist])),
+            "rmse": float(np.mean([m["rmse"] for m in mlist])),
+            "mae": float(np.mean([m["mae"] for m in mlist])),
+            "pos_acc_ratio": float(np.mean([m["acc"] > 0 for m in mlist])),
+        }
+
+    return {
+        "zero_anomaly": summarize(zero_metrics),
+        "raw_lr_ch0": summarize(raw_metrics),
+        "train_ols_prior": summarize(prior_metrics),
+    }
 
 
 def evaluate_validation(
@@ -43,12 +72,13 @@ def evaluate_validation(
     ddim_steps: int = 20,
     device: torch.device = torch.device("cuda:0"),
 ) -> dict:
-    """Run DDIM reverse sampling across the validation split and compute spatial metrics."""
+    """Run deterministic DDIM reverse sampling across validation split and reconstruct full HR field."""
     model.eval()
     all_metrics = []
+    gen = torch.Generator(device=device).manual_seed(1234)
 
     with torch.no_grad():
-        for b_x0, b_cond, b_mask in val_loader:
+        for b_x0, b_cond, b_mask, b_prior in val_loader:
             b_size = b_x0.shape[0]
             b_cond = b_cond.to(device)
 
@@ -58,11 +88,12 @@ def evaluate_validation(
                 shape=(b_size, 1, 128, 144),
                 num_inference_steps=ddim_steps,
                 eta=0.0,
+                generator=gen,
             )
 
-            recon_phys = val_ds.denormalize(recon_norm)  # [B, 1, 120, 140]
-            gt_phys = val_ds.denormalize(b_x0)            # [B, 1, 120, 140]
-            eval_mask = transform.unpad_tensor(b_mask).cpu().numpy()  # [B, 1, 120, 140]
+            recon_phys = val_ds.denormalize(recon_norm, prior=b_prior)  # [B, 1, 120, 140]
+            gt_phys = val_ds.denormalize(b_x0, prior=b_prior)            # [B, 1, 120, 140]
+            eval_mask = transform.unpad_tensor(b_mask).cpu().numpy()     # [B, 1, 120, 140]
 
             for i in range(b_size):
                 m = compute_spatial_metrics(
@@ -72,12 +103,11 @@ def evaluate_validation(
                 )
                 all_metrics.append(m)
 
-    # Average metrics over all validation samples
     keys = all_metrics[0].keys()
     avg_metrics = {k: float(np.mean([m[k] for m in all_metrics])) for k in keys}
     avg_metrics["acc_std"] = float(np.std([m["acc"] for m in all_metrics]))
+    avg_metrics["pos_acc_ratio"] = float(np.mean([m["acc"] > 0 for m in all_metrics]))
     avg_metrics["num_val_samples"] = len(all_metrics)
-
     return avg_metrics
 
 
@@ -88,37 +118,37 @@ def train_full_model(
     base_channels: int = 32,
     num_timesteps: int = 100,
     ddim_val_steps: int = 20,
-    val_every: int = 5,
-    patience: int = 8,  # Stop if no val improvement for 8 validation checks (40 epochs)
+    val_every: int = 2,
+    patience: int = 15,
     prediction_type: str = "sample",
+    residual_mode: bool = True,
+    seed: int = 42,
     device_str: str = "cuda:0" if torch.cuda.is_available() else "cpu",
 ) -> dict:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     device = torch.device(device_str)
+
     print("============================================================")
-    print(" HydroDiff: Full-Dataset Training & Validation Monitoring   ")
+    print(" HydroDiff: Leak-Free Full-Dataset Residual Diffusion Run   ")
     print(f" Device: {device} | Epochs: {epochs} | Batch Size: {batch_size}")
-    print(f" Base Channels: {base_channels} | Diffusion Steps: {num_timesteps}")
+    print(f" Residual Mode: {residual_mode} | Base Ch: {base_channels} | T: {num_timesteps}")
     print(f" Val Every: {val_every} epochs | DDIM Val Steps: {ddim_val_steps}")
     print("============================================================")
 
-    # Setup managed output directories
     exp_dir = experiment_dir("full_run")
     ckpt_dir = exp_dir / "checkpoints"
     fig_dir = exp_dir / "figures"
     log_dir = exp_dir / "logs"
 
-    # 1. Load data and create temporal splits
-    u_net_cache = paths.workspace_root / "cache" / "U_Net_3D"
-    hr_file = u_net_cache / "station_observations" / "hr_observations_ref1994_2010_aligned.npy"
-    lr_file = u_net_cache / "prepared" / "lr_unet" / "lr_data_reconstructed2.npy"
-
-    print("\n[1/4] Preparing temporal splits (80% Train, 10% Val, 10% Test)...")
+    print("\n[1/4] Preparing strictly leak-free temporal splits (80% Train, 10% Val, 10% Test)...")
     splits = create_spatiotemporal_splits(
-        hr_file=hr_file,
-        lr_file=lr_file,
         split_ratios=(0.8, 0.1, 0.1),
         pad_to=(128, 144),
         spatial_crop=None,
+        clim_floor_mm=0.1,
+        residual_mode=residual_mode,
+        return_prior=True,
     )
 
     train_ds = splits["train"]
@@ -127,13 +157,23 @@ def train_full_model(
     stats = splits["stats"]
     transform = splits["transform"]
 
-    print(f"Train samples: {len(train_ds)} | Val samples: {len(val_ds)} | Test samples: {len(test_ds)}")
-    print(f"Normalizer (Calibrated strictly on Train): Mean={stats['train_mean']:.4f}, Std={stats['train_std']:.4f}")
+    print(f"Train: {len(train_ds)} ({stats['train_date_range'][0]}..{stats['train_date_range'][1]})")
+    print(f"Val:   {len(val_ds)} ({stats['val_date_range'][0]}..{stats['val_date_range'][1]})")
+    print(f"Test:  {len(test_ds)} ({stats['test_date_range'][0]}..{stats['test_date_range'][1]})")
+    print(f"Target Normalizer (Train-Only): Mean={stats['train_mean']:.4f}, Std={stats['train_std']:.4f}")
+    if residual_mode:
+        print(f"Coarse OLS Prior (Train-Only): slope={stats['prior_ols_slope']:.4f}, intercept={stats['prior_ols_intercept']:.4f}")
+
+    val_baselines = compute_split_baselines(val_ds)
+    print(
+        f"Validation Baselines -> Zero RMSE: {val_baselines['zero_anomaly']['rmse']:.4f} | "
+        f"Raw LR Ch0 ACC: {val_baselines['raw_lr_ch0']['acc']:.4f} (RMSE={val_baselines['raw_lr_ch0']['rmse']:.4f}) | "
+        f"OLS Prior ACC: {val_baselines['train_ols_prior']['acc']:.4f} (RMSE={val_baselines['train_ols_prior']['rmse']:.4f})"
+    )
 
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True, pin_memory=True)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, pin_memory=True)
 
-    # 2. Initialize Model and Diffusion
     print("\n[2/4] Initializing ConditionalUNet & Diffusion Engine...")
     model = ConditionalUNet(
         in_channels=1,
@@ -142,7 +182,7 @@ def train_full_model(
         base_channels=base_channels,
         channel_multipliers=(1, 2, 4),
         num_res_blocks=2,
-        dropout=0.05,
+        dropout=0.1,
     ).to(device)
 
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -158,7 +198,6 @@ def train_full_model(
     total_opt_steps = epochs * len(train_loader)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=1e-6)
 
-    # 3. Training & Validation Loop
     print("\n[3/4] Launching training and validation loop...")
     history = {
         "train_loss": [],
@@ -180,7 +219,7 @@ def train_full_model(
         model.train()
         epoch_losses = []
 
-        for b_x0, b_cond, b_mask in train_loader:
+        for b_x0, b_cond, b_mask, _ in train_loader:
             b_x0 = b_x0.to(device, non_blocking=True)
             b_cond = b_cond.to(device, non_blocking=True)
             b_mask = b_mask.to(device, non_blocking=True)
@@ -199,7 +238,6 @@ def train_full_model(
         history["train_loss"].append(avg_train_loss)
         history["lr"].append(current_lr)
 
-        # Periodic Validation
         if epoch % val_every == 0 or epoch == epochs or epoch == 1:
             val_metrics = evaluate_validation(
                 model=model,
@@ -226,18 +264,21 @@ def train_full_model(
                 patience_counter = 0
                 best_tag = " -> [BEST MODEL SAVED]"
 
-                # Save best checkpoint
                 torch.save(
                     {
                         "epoch": epoch,
                         "model_state_dict": model.state_dict(),
                         "optimizer_state_dict": optimizer.state_dict(),
                         "val_metrics": val_metrics,
+                        "val_baselines": val_baselines,
                         "stats": stats,
                         "config": {
                             "base_channels": base_channels,
                             "prediction_type": prediction_type,
                             "num_timesteps": num_timesteps,
+                            "residual_mode": residual_mode,
+                            "dropout": 0.1,
+                            "seed": seed,
                         },
                     },
                     ckpt_dir / "best_model.pt",
@@ -246,24 +287,22 @@ def train_full_model(
                 patience_counter += 1
 
             print(
-                f"Epoch [{epoch:03d}/{epochs:03d}] - Train Loss: {avg_train_loss:.5f} | "
+                f"Epoch [{epoch:03d}/{epochs:03d}] - Loss: {avg_train_loss:.5f} | "
                 f"Val ACC: {val_metrics['acc']:.4f} (±{val_metrics['acc_std']:.3f}) | "
-                f"Val RMSE: {val_metrics['rmse']:.4f} | Amp Ratio: {val_metrics['amplitude_ratio']:.3f}"
+                f"Val RMSE: {val_metrics['rmse']:.4f} | Amp: {val_metrics['amplitude_ratio']:.3f}"
                 f"{best_tag}"
             )
 
-            # Early Stopping Check
             if patience_counter >= patience:
-                print(f"\n[Early Stopping triggered] Val ACC did not improve for {patience} checks. Best Epoch: {best_epoch} (ACC: {best_val_acc:.4f})")
+                print(
+                    f"\n[Early Stopping triggered] Val ACC did not improve for {patience} checks. "
+                    f"Best Epoch: {best_epoch} (ACC: {best_val_acc:.4f})"
+                )
                 break
-        else:
-            if epoch % 2 == 0:
-                print(f"Epoch [{epoch:03d}/{epochs:03d}] - Train Loss: {avg_train_loss:.5f} | LR: {current_lr:.6e}")
 
     elapsed_time = time.time() - start_time
     print(f"\nTraining completed in {elapsed_time:.1f}s. Best Epoch: {best_epoch} with Val ACC: {best_val_acc:.4f}")
 
-    # Save latest checkpoint
     torch.save(
         {
             "epoch": epoch,
@@ -274,11 +313,9 @@ def train_full_model(
         ckpt_dir / "latest_model.pt",
     )
 
-    # 4. Save Logs and Training Curves
     print("\n[4/4] Generating training curves and saving metrics...")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5), dpi=150)
 
-    # Loss curve
     ax1.plot(range(1, len(history["train_loss"]) + 1), history["train_loss"], label="Train Loss (Masked MSE)", color="tab:blue", lw=2)
     ax1.set_xlabel("Epoch")
     ax1.set_ylabel("Loss")
@@ -286,17 +323,23 @@ def train_full_model(
     ax1.grid(True, linestyle="--", alpha=0.6)
     ax1.legend()
 
-    # Validation ACC & RMSE
-    ax2.plot(history["val_epochs"], history["val_acc"], label="Val ACC", color="tab:red", marker="o", lw=2)
+    ax2.plot(history["val_epochs"], history["val_acc"], label="HydroDiff Val ACC", color="tab:red", marker="o", lw=2)
+    ax2.axhline(
+        y=val_baselines["raw_lr_ch0"]["acc"],
+        color="tab:gray",
+        linestyle="--",
+        label=f"Raw LR Ch0 ACC ({val_baselines['raw_lr_ch0']['acc']:.4f})",
+    )
     ax2.axhline(y=best_val_acc, color="tab:red", linestyle=":", label=f"Best ACC ({best_val_acc:.4f} @ Ep {best_epoch})")
     ax2.set_xlabel("Epoch")
     ax2.set_ylabel("ACC", color="tab:red")
     ax2.tick_params(axis="y", labelcolor="tab:red")
     ax2.set_title("Validation Generalization Dynamics")
     ax2.grid(True, linestyle="--", alpha=0.6)
+    ax2.legend(loc="lower right")
 
     ax2_right = ax2.twinx()
-    ax2_right.plot(history["val_epochs"], history["val_rmse"], label="Val RMSE", color="tab:green", marker="s", linestyle="--")
+    ax2_right.plot(history["val_epochs"], history["val_rmse"], label="Val RMSE", color="tab:green", marker="s", linestyle="--", alpha=0.7)
     ax2_right.set_ylabel("RMSE", color="tab:green")
     ax2_right.tick_params(axis="y", labelcolor="tab:green")
 
@@ -306,10 +349,10 @@ def train_full_model(
     plt.close()
     print(f"Saved training curves to: {curve_path}")
 
-    # Save complete JSON history
     summary_report = {
         "best_epoch": best_epoch,
         "best_val_acc": best_val_acc,
+        "val_baselines": val_baselines,
         "epochs_trained": len(history["train_loss"]),
         "elapsed_seconds": elapsed_time,
         "stats": stats,
@@ -327,15 +370,17 @@ def train_full_model(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="HydroDiff Full Training")
+    parser = argparse.ArgumentParser(description="HydroDiff Leak-Free Full Training")
     parser.add_argument("--epochs", type=int, default=100, help="Maximum number of training epochs")
     parser.add_argument("--batch_size", type=int, default=16, help="Batch size")
     parser.add_argument("--lr", type=float, default=3e-4, help="Learning rate")
     parser.add_argument("--base_channels", type=int, default=32, help="UNet base channels")
     parser.add_argument("--num_timesteps", type=int, default=100, help="Diffusion timesteps T")
     parser.add_argument("--ddim_val_steps", type=int, default=20, help="DDIM sampling steps during validation")
-    parser.add_argument("--val_every", type=int, default=5, help="Validation frequency (epochs)")
-    parser.add_argument("--patience", type=int, default=8, help="Early stopping patience (number of val checks)")
+    parser.add_argument("--val_every", type=int, default=2, help="Validation frequency (epochs)")
+    parser.add_argument("--patience", type=int, default=15, help="Early stopping patience (number of val checks)")
+    parser.add_argument("--no_residual", action="store_true", help="Disable residual diffusion mode")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu", help="Device")
 
     args = parser.parse_args()
@@ -348,5 +393,7 @@ if __name__ == "__main__":
         ddim_val_steps=args.ddim_val_steps,
         val_every=args.val_every,
         patience=args.patience,
+        residual_mode=not args.no_residual,
+        seed=args.seed,
         device_str=args.device,
     )
