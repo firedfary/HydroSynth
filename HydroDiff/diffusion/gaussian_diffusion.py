@@ -1,10 +1,12 @@
-"""Gaussian Diffusion Engine for Conditional Downscaling.
+"""Gaussian Diffusion Engine for Conditional Downscaling & EOF Residual Diffusion.
 
 Implements:
-- Cosine beta schedule (Nichol & Dhariwal 2021).
+- Cosine and linear beta schedules (Nichol & Dhariwal 2021).
 - Closed-form forward diffusion q(x_t | x_0).
-- Masked training loss calculation.
-- Fast deterministic DDIM reverse sampling (Song et al., 2020) and standard DDPM sampling.
+- Masked training loss for ``epsilon``, ``sample`` (x_0), or ``v`` prediction.
+- Fixed DDIM reverse sampling (Song et al. 2020) using ``np.linspace`` so
+  ``t = T - 1`` and ``t = 0`` are always covered.
+- Optional ``clip_x0`` for stability in EOF / normalized precipitation spaces.
 """
 
 from __future__ import annotations
@@ -19,12 +21,7 @@ import torch.nn.functional as F
 
 
 def betas_for_alpha_bar(num_diffusion_timesteps: int, max_beta: float = 0.999) -> torch.Tensor:
-    """
-    Create a beta schedule that discretizes the given alpha_t_bar function,
-    which defines the cumulative product of (1-beta) over time from t = [0,1].
-    
-    Contains an offset to prevent beta from being too small near t = 0.
-    """
+    """Discretize cosine alpha_bar schedule from t = [0, 1]."""
     betas = []
     for i in range(num_diffusion_timesteps):
         t1 = i / num_diffusion_timesteps
@@ -36,7 +33,11 @@ def betas_for_alpha_bar(num_diffusion_timesteps: int, max_beta: float = 0.999) -
     return torch.tensor(betas, dtype=torch.float32)
 
 
-def extract(tensor: torch.Tensor, timesteps: torch.Tensor, broadcast_shape: Tuple[int, ...]) -> torch.Tensor:
+def extract(
+    tensor: torch.Tensor,
+    timesteps: torch.Tensor,
+    broadcast_shape: Tuple[int, ...],
+) -> torch.Tensor:
     """Extract coefficients at specified timesteps and reshape for broadcasting."""
     res = tensor.to(timesteps.device)[timesteps].float()
     while len(res.shape) < len(broadcast_shape):
@@ -44,10 +45,16 @@ def extract(tensor: torch.Tensor, timesteps: torch.Tensor, broadcast_shape: Tupl
     return res
 
 
+def build_ddim_timesteps(num_timesteps: int, num_inference_steps: int) -> list[int]:
+    """Return strictly decreasing unique DDIM timesteps ALWAYS covering T-1 and 0."""
+    steps = max(1, min(int(num_inference_steps), int(num_timesteps)))
+    raw = np.linspace(0, num_timesteps - 1, steps).round().astype(np.int64)
+    uniq = np.unique(raw)[::-1]
+    return [int(t) for t in uniq]
+
+
 class GaussianDiffusion(nn.Module):
-    """
-    Gaussian Diffusion process wrapper for training and sampling.
-    """
+    """Gaussian Diffusion process wrapper for training and sampling."""
 
     def __init__(
         self,
@@ -56,13 +63,16 @@ class GaussianDiffusion(nn.Module):
         prediction_type: str = "epsilon",
     ):
         super().__init__()
-        self.num_timesteps = num_timesteps
+        self.num_timesteps = int(num_timesteps)
         self.prediction_type = prediction_type
 
+        if prediction_type not in ("epsilon", "sample", "v"):
+            raise ValueError(f"Unknown prediction_type: {prediction_type}")
+
         if beta_schedule == "cosine":
-            betas = betas_for_alpha_bar(num_timesteps)
+            betas = betas_for_alpha_bar(self.num_timesteps)
         elif beta_schedule == "linear":
-            betas = torch.linspace(1e-4, 0.02, num_timesteps, dtype=torch.float32)
+            betas = torch.linspace(1e-4, 0.02, self.num_timesteps, dtype=torch.float32)
         else:
             raise ValueError(f"Unknown beta schedule: {beta_schedule}")
 
@@ -70,7 +80,6 @@ class GaussianDiffusion(nn.Module):
         alphas_cumprod = torch.cumprod(alphas, dim=0)
         alphas_cumprod_prev = F.pad(alphas_cumprod[:-1], (1, 0), value=1.0)
 
-        # Register buffers for forward process
         self.register_buffer("betas", betas)
         self.register_buffer("alphas", alphas)
         self.register_buffer("alphas_cumprod", alphas_cumprod)
@@ -80,7 +89,6 @@ class GaussianDiffusion(nn.Module):
         self.register_buffer("sqrt_recip_alphas_cumprod", torch.sqrt(1.0 / alphas_cumprod))
         self.register_buffer("sqrt_recipm1_alphas_cumprod", torch.sqrt(1.0 / alphas_cumprod - 1.0))
 
-        # Posterior variance for DDPM
         posterior_variance = betas * (1.0 - alphas_cumprod_prev) / (1.0 - alphas_cumprod)
         self.register_buffer("posterior_variance", posterior_variance)
         self.register_buffer(
@@ -97,11 +105,15 @@ class GaussianDiffusion(nn.Module):
         """Forward diffusion q(x_t | x_0): diffuse target to timestep t."""
         if noise is None:
             noise = torch.randn_like(x_0)
-
         sqrt_alpha_bar = extract(self.sqrt_alphas_cumprod, timesteps, x_0.shape)
         sqrt_one_minus_alpha_bar = extract(self.sqrt_one_minus_alphas_cumprod, timesteps, x_0.shape)
-
         return sqrt_alpha_bar * x_0 + sqrt_one_minus_alpha_bar * noise
+
+    def get_v(self, x_0: torch.Tensor, noise: torch.Tensor, timesteps: torch.Tensor) -> torch.Tensor:
+        """Compute velocity target v = sqrt(alpha_bar) * eps - sqrt(1 - alpha_bar) * x_0."""
+        sqrt_alpha_bar = extract(self.sqrt_alphas_cumprod, timesteps, x_0.shape)
+        sqrt_one_minus_alpha_bar = extract(self.sqrt_one_minus_alphas_cumprod, timesteps, x_0.shape)
+        return sqrt_alpha_bar * noise - sqrt_one_minus_alpha_bar * x_0
 
     def compute_loss(
         self,
@@ -109,34 +121,32 @@ class GaussianDiffusion(nn.Module):
         x_0: torch.Tensor,
         condition: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
+        sample_weights: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, dict]:
-        """
-        Compute masked diffusion training loss.
-        
-        Args:
-            model: Conditional UNet
-            x_0: Clean normalized target [B, 1, H, W]
-            condition: Driving condition [B, C_cond, H, W]
-            mask: Spatial valid mask [B, 1, H, W] (1 for valid station/land, 0 for invalid)
-        """
+        """Compute masked diffusion training loss for epsilon, sample, or v prediction."""
         batch_size = x_0.shape[0]
         timesteps = torch.randint(0, self.num_timesteps, (batch_size,), device=x_0.device).long()
         noise = torch.randn_like(x_0)
-
-        # Forward diffuse
         x_t = self.q_sample(x_0=x_0, timesteps=timesteps, noise=noise)
 
-        # Predict noise
-        pred_noise = model(x_t, timesteps, condition)
+        model_out = model(x_t, timesteps, condition)
 
         if self.prediction_type == "epsilon":
             target = noise
-            loss_raw = (pred_noise - target) ** 2
         elif self.prediction_type == "sample":
             target = x_0
-            loss_raw = (pred_noise - target) ** 2
+        elif self.prediction_type == "v":
+            target = self.get_v(x_0, noise, timesteps)
         else:
             raise NotImplementedError(f"Prediction type {self.prediction_type} not supported")
+
+        loss_raw = (model_out - target) ** 2
+
+        if sample_weights is not None:
+            w = sample_weights.float().to(x_0.device)
+            while len(w.shape) < len(loss_raw.shape):
+                w = w.unsqueeze(-1)
+            loss_raw = loss_raw * w
 
         if mask is not None:
             mask_expanded = mask.float().expand_as(loss_raw)
@@ -145,11 +155,10 @@ class GaussianDiffusion(nn.Module):
             loss = loss_raw.mean()
 
         metrics = {
-            "loss": loss.item(),
-            "pred_mean": pred_noise.mean().item(),
-            "pred_std": pred_noise.std().item(),
+            "loss": float(loss.item()),
+            "pred_mean": float(model_out.mean().item()),
+            "pred_std": float(model_out.std().item()),
         }
-
         return loss, metrics
 
     @torch.no_grad()
@@ -164,6 +173,38 @@ class GaussianDiffusion(nn.Module):
         sqrt_recipm1_alpha = extract(self.sqrt_recipm1_alphas_cumprod, timesteps, x_t.shape)
         return sqrt_recip_alpha * x_t - sqrt_recipm1_alpha * eps
 
+    def _model_out_to_x0_eps(
+        self,
+        model_out: torch.Tensor,
+        x_t: torch.Tensor,
+        alpha_bar_t: torch.Tensor,
+        clip_x0: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        sqrt_ab = torch.sqrt(torch.clamp(alpha_bar_t, min=1e-8))
+        sqrt_1m_ab = torch.sqrt(torch.clamp(1.0 - alpha_bar_t, min=1e-8))
+
+        if self.prediction_type == "epsilon":
+            eps_pred = model_out
+            pred_x0 = (x_t - sqrt_1m_ab * eps_pred) / sqrt_ab
+            if clip_x0 is not None:
+                pred_x0 = torch.clamp(pred_x0, -clip_x0, clip_x0)
+                eps_pred = (x_t - sqrt_ab * pred_x0) / sqrt_1m_ab
+        elif self.prediction_type == "sample":
+            pred_x0 = model_out
+            if clip_x0 is not None:
+                pred_x0 = torch.clamp(pred_x0, -clip_x0, clip_x0)
+            eps_pred = (x_t - sqrt_ab * pred_x0) / sqrt_1m_ab
+        elif self.prediction_type == "v":
+            pred_x0 = sqrt_ab * x_t - sqrt_1m_ab * model_out
+            eps_pred = sqrt_ab * model_out + sqrt_1m_ab * x_t
+            if clip_x0 is not None:
+                pred_x0 = torch.clamp(pred_x0, -clip_x0, clip_x0)
+                eps_pred = (x_t - sqrt_ab * pred_x0) / sqrt_1m_ab
+        else:
+            raise NotImplementedError(f"Prediction type {self.prediction_type} not supported")
+
+        return pred_x0, eps_pred
+
     @torch.no_grad()
     def ddim_sample(
         self,
@@ -174,61 +215,59 @@ class GaussianDiffusion(nn.Module):
         eta: float = 0.0,
         generator: Optional[torch.Generator] = None,
         return_intermediates: bool = False,
+        clip_x0: Optional[float] = None,
+        noise_scale: float = 1.0,
     ) -> torch.Tensor | Tuple[torch.Tensor, list]:
-        """
-        Fast DDIM reverse sampling.
-        
-        Args:
-            model: Conditional UNet
-            condition: Driving condition [B, C_cond, H, W]
-            shape: Shape of target [B, 1, H, W]
-            num_inference_steps: Number of DDIM steps (e.g., 20~50)
-            eta: Stochasticity parameter (0.0 = deterministic DDIM)
-            generator: PyTorch random generator for reproducibility
-            return_intermediates: Whether to return intermediate trajectory images
-        """
+        """Fast DDIM reverse sampling covering t = T-1 down to t = 0."""
         device = condition.device
         batch_size = shape[0]
 
-        # Subsample timesteps uniformly across [0, num_timesteps - 1]
-        step_ratio = self.num_timesteps // num_inference_steps
-        timesteps = (np.arange(num_inference_steps) * step_ratio).round().astype(np.int64)
-        timesteps = list(reversed(timesteps))
+        timesteps = build_ddim_timesteps(self.num_timesteps, num_inference_steps)
 
-        # Initial pure Gaussian noise
-        x_t = torch.randn(shape, generator=generator, device=device).float()
+        x_t = torch.randn(shape, generator=generator, device=device).float() * float(noise_scale)
         intermediates = [x_t.clone()]
 
         for i, t_idx in enumerate(timesteps):
             t = torch.full((batch_size,), t_idx, device=device, dtype=torch.long)
             prev_t_idx = timesteps[i + 1] if i + 1 < len(timesteps) else -1
-            prev_t = torch.full((batch_size,), prev_t_idx, device=device, dtype=torch.long) if prev_t_idx >= 0 else None
+            prev_t = (
+                torch.full((batch_size,), prev_t_idx, device=device, dtype=torch.long)
+                if prev_t_idx >= 0
+                else None
+            )
 
-            # Model prediction
             model_out = model(x_t, t, condition)
-
             alpha_bar_t = extract(self.alphas_cumprod, t, x_t.shape)
-            alpha_bar_prev = extract(self.alphas_cumprod, prev_t, x_t.shape) if prev_t is not None else torch.ones_like(alpha_bar_t)
+            alpha_bar_prev = (
+                extract(self.alphas_cumprod, prev_t, x_t.shape)
+                if prev_t is not None
+                else torch.ones_like(alpha_bar_t)
+            )
 
-            if self.prediction_type == "epsilon":
-                eps_pred = model_out
-                pred_x0 = (x_t - torch.sqrt(1.0 - alpha_bar_t) * eps_pred) / torch.sqrt(alpha_bar_t)
-            elif self.prediction_type == "sample":
-                pred_x0 = model_out
-                eps_pred = (x_t - torch.sqrt(alpha_bar_t) * pred_x0) / torch.sqrt(torch.clamp(1.0 - alpha_bar_t, min=1e-8))
-            else:
-                raise NotImplementedError(f"Prediction type {self.prediction_type} not supported")
+            pred_x0, eps_pred = self._model_out_to_x0_eps(
+                model_out=model_out,
+                x_t=x_t,
+                alpha_bar_t=alpha_bar_t,
+                clip_x0=clip_x0,
+            )
 
             if prev_t_idx < 0:
-                # Reached t=0
                 x_t = pred_x0
             else:
-                # DDIM step equation
                 sigma = eta * torch.sqrt(
-                    (1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t) * (1.0 - alpha_bar_t / alpha_bar_prev)
+                    torch.clamp(
+                        (1.0 - alpha_bar_prev)
+                        / torch.clamp(1.0 - alpha_bar_t, min=1e-8)
+                        * (1.0 - alpha_bar_t / torch.clamp(alpha_bar_prev, min=1e-8)),
+                        min=0.0,
+                    )
                 )
-                pred_dir = torch.sqrt(torch.clamp(1.0 - alpha_bar_prev - sigma**2, min=0.0)) * eps_pred
-                noise = torch.randn(x_t.shape, generator=generator, device=device) if eta > 0 else 0.0
+                pred_dir = torch.sqrt(torch.clamp(1.0 - alpha_bar_prev - sigma ** 2, min=0.0)) * eps_pred
+                noise = (
+                    torch.randn(x_t.shape, generator=generator, device=device)
+                    if eta > 0
+                    else 0.0
+                )
                 x_t = torch.sqrt(alpha_bar_prev) * pred_x0 + pred_dir + sigma * noise
 
             if return_intermediates:
@@ -237,3 +276,28 @@ class GaussianDiffusion(nn.Module):
         if return_intermediates:
             return x_t, intermediates
         return x_t
+
+    @torch.no_grad()
+    def ddim_sample_v(
+        self,
+        model: nn.Module,
+        condition: torch.Tensor,
+        shape: Tuple[int, ...],
+        num_inference_steps: int = 50,
+        eta: float = 0.0,
+        generator: Optional[torch.Generator] = None,
+        clip_x0: Optional[float] = 6.0,
+        noise_scale: float = 1.0,
+    ) -> torch.Tensor:
+        """Convenience wrapper for DDIM sampling when using v-prediction or sample-prediction."""
+        return self.ddim_sample(
+            model=model,
+            condition=condition,
+            shape=shape,
+            num_inference_steps=num_inference_steps,
+            eta=eta,
+            generator=generator,
+            return_intermediates=False,
+            clip_x0=clip_x0,
+            noise_scale=noise_scale,
+        )
