@@ -36,15 +36,16 @@
 
 # Figure & Slide Design Rules (配图与幻灯片设计总则)
 
-- **强制调用技能**：任何 PPT 幻灯片、论文配图的创建、重绘、配色或版式修改，必须先调用 `research-visual-design` 技能（项目内路径 `.claude/skills/research-visual-design/SKILL.md`）。该技能中的问题—方案对照表、配色/色标/地图规范、事实核对与 QA 清单对本仓库具有约束力。
-- **本仓红线（技能已详述，此处只列不可妥协者）**：
-  - 配色按角色分配：基线灰、对照蓝紫、最终模型玫红 `#C8467E`；同一模型全文同色；原始马卡龙浅色不得直接填充主数据，第二指标用浅底 + 深色纹理。
-  - 色标：降水距平保留 `BrBG`；技巧/相关/差值场使用深端—白—深端对称发散色标；非负归因量用白→玫红；同量纲子图共用一个色标。
-  - 中国地图：国界深、省界浅；域外陆地浅灰、海洋白；保留南海小图；显著性必须在图上可见；统计量放图内而非标题。
-  - 振幅诚实：不得用逐图归一化、截断或非线性色阶让弱振幅预报“看起来”与观测同等强度；若采用，必须在图内标注原始 RMS、色标与图注中说明。
-  - 文字：期刊配图不加整图大标题；模型显示名禁用 `Flagship`、`Causal`、`Confirmatory`。
-  - 落盘：重绘图写入新目录（`figures_<风格>修订`、`<exp>_v2`），不覆盖已投稿版本，并同时满足双重归档规范。
-- **不要在本文件里继续展开细节**：新增或修改规则时改技能文件；AGENTS.md 只保留触发条件、红线和指向。
+- **按任务分流调用技能（强制）**：
+  - 科研/组会 PPT 创建、改版与审计 → `.claude/skills/research-slide-design/SKILL.md`（Git 追踪模板：`.claude/skills/research-slide-design/assets/template_remap.pptx`）。
+  - 论文统计数据图、配色色标、中国地图 → `.claude/skills/research-visual-design/SKILL.md`。
+  - 论文模型架构纯矢量 SVG → `.claude/skills/paper-arch-diagram/SKILL.md`。
+- **本仓不可妥协红线**：
+  - 配色按角色分配：数据图（基线灰、对照蓝紫、最终模型玫红 `#C8467E`）；PPT（海军蓝 `#1F3A5F`、青绿 `#0F766E`、琥珀 `#B45309`）；同一模型全文同色。
+  - 色标：降水距平保留 `BrBG`；技巧/相关/差值场使用深端—白—深端对称发散色标；同量纲子图共用色标；中国地图国界深、省界浅、保留南海小图、显著性可见、振幅诚实标注。
+  - 文字：禁用 `Flagship`、`Causal`、`Confirmatory` 与营销化修辞；PPT 严禁出现 `exp*` 等内部实验代号与页内脚注/角标杂音。
+  - 落盘：成品不覆盖旧版本；汇报成品 `.pptx` 仅存桌面课题目录，`.claude/skills/**/assets/` 下的可复用空白模板允许 Git 追踪。
+- **不要在本文件里继续展开细则**：新增或修改规范时直接改对应技能文件，`AGENTS.md` 只保留触发条件、红线和路径指针。
 
 # Academic Paper Writing & Formatting Rules (学术论文写作与排版规范)
 
@@ -79,27 +80,11 @@
 - Plan-First Workflow: Always present the proposed draft text, tables, and images in the implementation plan first. Wait for the user's explicit approval before modifying the original `.docx` file.
 - 数值精度：所有数据如无特殊说明均须保留两位小数，包括表格中的数据。
 
-# PPT Generation Rules (演示文稿视觉与结构化设计规范)
+# PPT Generation Rules (演示文稿生成指向)
 
-- **画布尺寸**：生成 PPT 时统一使用标准 16:9 宽屏画布（13.333 × 7.5 英寸 / 33.867 × 19.05 cm / 960 × 540 pt / 1280 × 720 px）。
-- **底色与基调**：纯白底色（`#FFFFFF`），主板采用现代扁平卡片化（Card-based Modular UI）设计，严禁无结构的整页大文本框。
-- **排版推荐工作流**：优先推荐使用 `ppt-master` 技能或基于 1280×720 SVG 的组件化渲染流程编译为 PPTX，确保容器阴影、圆角、标签对齐的像素级工业质感。
-- **落盘路径约束**：严禁保存在代码仓库中，必须直接落盘于桌面上对应的项目文件夹（自研成果存入 `02_自研课题与论文/<对应课题名>/`，外部文献/课程汇报存入 `01_外部文献与审稿/<对应专题名>/`）。
-- **单页文字预算红线（铁律）**：
-  - 中文汇报：单页正文字数严格控制在 **250~350 汉字** 以内（不含图表标注与页脚）。
-  - 英文汇报：单页正文字数严格控制在 **70~110 单词** 以内。
-  - 单条 Bullet 长度红线：单条要点严禁超过 2 行（中文 ≤ 25 字，英文 ≤ 14 词）。
-- **动宾/结论先导结构**：严禁出现整段自然语言解释、大段背景叙述或教科书式长句。必须采用 `【核心结论/关键技术】+ 简短论据/数据支撑` 的凝练格式，关键参数与对比数据加粗高亮。
-- **信息图表化优先原则（拒绝纯文字铺开）**：任何单页幻灯片必须拥有明确的视觉重心（Visual Anchor）：
-  - 凡对比必作表/图：多模型性能对比、消融实验一律使用“高对比度表格”或“原生矢量柱状图/折线图”呈现，禁止以列表文字念数据。
-  - 凡机制必作流程轴/公式卡片：算法流程、海-云-气物理演变一律使用“带箭头流转卡片组”或“独立公式高亮胶囊”表达。
-  - 核心指标必作 KPI 看板：突出关键成果时，必须提取大字号（28~36pt）彩色加粗数字徽章（如 `+107.80% ACC`、`p=99.60%`）。
-- **版式细则统一走技能**：卡片版式、字体字号、KPI 看板与图表现代化规范见 `research-visual-design` 技能，本节不再重复。
-- **多渠道图表资产自动装配流水线**：严禁在无图时退化为纯文本，按以下优先级装配：
-  1. 第一优先级（课题原生图库）：主动检索桌面 `02_自研课题与论文/<课题>/figures/` 中已沉淀的高清实验评估图、架构图、Taylor 统计图。
-  2. 第二优先级（手稿嵌入图提取）：若桌面存在相关课题 `.docx` 手稿，自动解压其 `word/media/` 提取高分辨率论文图。
-  3. 第三优先级（原生代码矢量图）：性能时效对比、参数消融、技术路线图，直接在代码中生成原生 SVG/矢量形状与表格。
-  4. 第四优先级（Nano Banana 概念生图）：仅在缺乏物理机制示意图或需要宏观科学概念封面图时，调用 `generate_image` 绘制简约学术插图。
+- **强制工作流与模板**：所有科研/组会 PPT 必须遵循 `.claude/skills/research-slide-design/SKILL.md`，优先基于 `.claude/skills/research-slide-design/assets/template_remap.pptx` 与 `scripts/slide_helpers.py` 以原生 `python-pptx` + 300-DPI `matplotlib` 构建，严禁依赖 SVG→PPTX 编译管线。
+- **落盘约束**：成品 `.pptx` 严禁保存在代码仓库中，须落盘于桌面对应课题目录（自研：`02_自研课题与论文/<课题>/`，外部：`01_外部文献与审稿/<专题>/`），BaseName ≤ 20 字符。
+- **强制 QA 闭环**：交付前必须运行 `.claude/skills/research-slide-design/scripts/audit_and_export.py` 完成自动化体检与 PowerPoint COM 导出，并逐页目检 PNG 确认无溢出、无遮挡、无冗余角标及内部代号。
 
 # TECHNICAL_REPORT & TECHNICAL_DOCUMENTATION Rules
 
