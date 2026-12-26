@@ -73,12 +73,8 @@
 
 # Work Report Rules
 
-- Work Report Path: `C:\Users\fired\OneDrive\Desktop\工作汇报.docx`.
-- Work Report Style: Strictly follow the academic, objective, and third-person narrative style of the previous reports.
-- Text Formatting: All written text in paragraphs and tables must be plain text. Do NOT use bold, italics, custom colors, or other special text formatting in Word.
-- Tables and Figures: Tables should use the standard Word "Table Grid" style with plain text. Figures should be added as inline pictures with captions (e.g., "图1 ...").
-- Plan-First Workflow: Always present the proposed draft text, tables, and images in the implementation plan first. Wait for the user's explicit approval before modifying the original `.docx` file.
-- 数值精度：所有数据如无特殊说明均须保留两位小数，包括表格中的数据。
+- **强制调用技能与格式隔离**：编写、修改或审校工作汇报（桌面 `工作汇报.docx`）时，必须先读取并遵循 `.claude/skills/work-report/SKILL.md`，基于技能自带空白模板 `.claude/skills/work-report/assets/template_work_report.docx`（`等线 11 pt`、`1.16` 倍行距、段后 `8 pt`、纯文本无加粗/斜体/颜色）构建，**严禁套用上方 `# Academic Paper Writing & Formatting Rules` 的论文格式**。
+- **核心红线**：先展示草稿与配图预览，获明确同意后再写入 `.docx`；全文及配图严禁出现内部项目/模型代号、代码类名、具体实验次数/折数等研发内部信息，禁用别名括号（首提直接写“均方误差MSE”，后续直写“MSE”）；所有小数统一保留两位小数；落盘后须运行 `.claude/skills/work-report/scripts/verify_work_report.py` 校验通过。
 
 # PPT Generation Rules (演示文稿生成指向)
 
