@@ -7,7 +7,9 @@ Usage:
 import re
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
+from lxml import etree as ET
 from pptx import Presentation
 
 BANNED_TERMS = [
@@ -18,6 +20,81 @@ BANNED_TERMS = [
     "边界原则：", "边界启示：", "图注：", "来源：", "注：",
 ]
 INTERNAL_CODE_PAT = re.compile(r"\bexp\d+[a-z]?\b|\brun_\w+|\bckpt\b|\.json\b|\.py\b", re.I)
+
+XML_NS = {
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "a14": "http://schemas.microsoft.com/office/drawing/2010/main",
+    "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+}
+PSEUDO_FORMULA_PAT = re.compile(
+    r"[μσγερτξη]_[A-Za-z0-9√]"
+    r"|\^\([A-Za-z0-9]+\)"
+    r"|√[A-Za-z(]"
+    r"|∂[xy]"
+    r"|∇[A-Z]"
+    r"|[₀₁₂₃₄₅₆₇₈₉]"
+    r"|\([A-Z]\s*[−-]\s*[A-Z]\)\s*/\s*\("
+)
+
+
+def _audit_omml_xml(pptx_path: Path):
+    """Inspect slide XML inside the PPTX zip for native OMML counts, defects, and pseudo-formulas."""
+    total_a14m = total_omath = total_omath_para = 0
+    per_slide = {}
+    omml_issues = []
+    pseudo_formulas = []
+    a_ns = XML_NS["a"]
+    w_ns = XML_NS["w"]
+    mc_fb_tag = f"{{{XML_NS['mc']}}}Fallback"
+
+    with zipfile.ZipFile(str(pptx_path), "r") as zf:
+        slide_names = [
+            n for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)
+        ]
+        slide_names.sort(key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1)))
+
+        for name in slide_names:
+            si = int(re.search(r"slide(\d+)\.xml$", name).group(1))
+            root = ET.fromstring(zf.read(name))
+
+            c_a14 = len(root.xpath(".//a14:m", namespaces=XML_NS))
+            c_om = len(root.xpath(".//m:oMath", namespaces=XML_NS))
+            c_op = len(root.xpath(".//m:oMathPara", namespaces=XML_NS))
+            total_a14m += c_a14
+            total_omath += c_om
+            total_omath_para += c_op
+            if c_a14 or c_om or c_op:
+                per_slide[f"P{si:02d}"] = c_om
+
+            # Validate every math run (<m:r>)
+            for mr in root.xpath(".//m:r", namespaces=XML_NS):
+                if mr.findall(f"{{{w_ns}}}rPr"):
+                    omml_issues.append((si, "residual_w_rPr", "".join(mr.itertext())[:24]))
+                arprs = mr.findall(f"{{{a_ns}}}rPr")
+                if not arprs:
+                    omml_issues.append((si, "missing_a_rPr", "".join(mr.itertext())[:24]))
+                else:
+                    sz = arprs[0].get("sz")
+                    if sz is not None:
+                        try:
+                            if int(sz) < 1000:
+                                omml_issues.append((si, f"math_font_sz={sz}", "".join(mr.itertext())[:24]))
+                        except ValueError:
+                            omml_issues.append((si, f"invalid_sz={sz}", "".join(mr.itertext())[:24]))
+
+            # Scan non-fallback text nodes for plain-text pseudo-formulas
+            for at in root.xpath(".//a:t", namespaces=XML_NS):
+                if not at.text:
+                    continue
+                if any(anc.tag == mc_fb_tag for anc in at.iterancestors()):
+                    continue
+                m = PSEUDO_FORMULA_PAT.search(at.text)
+                if m:
+                    pseudo_formulas.append((si, m.group(0), at.text.strip()[:45]))
+
+    return total_a14m, total_omath, total_omath_para, per_slide, omml_issues, pseudo_formulas
 
 
 def audit_pptx(pptx_path: Path):
@@ -51,12 +128,18 @@ def audit_pptx(pptx_path: Path):
                 if INTERNAL_CODE_PAT.search(txt):
                     code_hits.append((si, txt[:50]))
 
+    a14m, omath, omath_para, per_slide, omml_issues, pseudo_formulas = _audit_omml_xml(pptx_path)
+    slide_summary = ", ".join(f"{k}:{v}" for k, v in per_slide.items()) or "none"
+
     print(f"=== AUDIT: {pptx_path.name} ({len(prs.slides)} slides, {sw:.3f}x{sh:.3f} in) ===")
     print(f"  out_of_bounds   : {len(oob)} {oob[:5]}")
     print(f"  small_fonts<10pt: {len(small_fonts)} {small_fonts[:5]}")
     print(f"  left_footers    : {len(left_footers)} {left_footers[:5]}")
     print(f"  banned_hits     : {len(banned_hits)} {banned_hits[:5]}")
     print(f"  internal_codes  : {len(code_hits)} {code_hits[:5]}")
+    print(f"  omml_equations  : a14:m={a14m}, oMath={omath}, oMathPara={omath_para} (slides: {slide_summary})")
+    print(f"  omml_issues     : {len(omml_issues)} {omml_issues[:5]}")
+    print(f"  pseudo_formulas : {len(pseudo_formulas)} {pseudo_formulas[:5]}")
     return len(prs.slides)
 
 
